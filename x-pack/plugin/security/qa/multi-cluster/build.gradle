@@ -12,7 +12,24 @@ apply plugin: 'elasticsearch.rest-resources'
 apply plugin: 'elasticsearch.bwc-test'
 apply plugin: 'elasticsearch.bc-upgrade-test'
 
+// Temporary local bootstrap: reuse the private serverless UIAM fixture without a cross-build dependency.
+def uiamFixture = rootProject.file('../serverless-test-fixture/uiam-fixture/src/main')
+sourceSets.javaRestTest {
+  java.srcDir(new File(uiamFixture, 'java'))
+  resources.srcDir(new File(uiamFixture, 'resources'))
+}
+
 dependencies {
+  javaRestTestImplementation project(':test:fixtures:testcontainer-utils')
+  javaRestTestImplementation project(':libs:lz4')
+  javaRestTestImplementation "org.testcontainers:testcontainers:${versions.testcontainer}"
+  javaRestTestImplementation "com.github.docker-java:docker-java-api:${versions.dockerJava}"
+  javaRestTestImplementation "com.nimbusds:nimbus-jose-jwt:10.0.2"
+  javaRestTestImplementation "com.azure:azure-cosmos:4.81.0"
+  javaRestTestImplementation "org.slf4j:slf4j-api:${versions.slf4j}"
+  javaRestTestImplementation "com.fasterxml.jackson.core:jackson-databind:${versions.jackson}"
+  javaRestTestRuntimeOnly "com.fasterxml.jackson.core:jackson-core:${versions.jackson}"
+  javaRestTestRuntimeOnly "com.fasterxml.jackson.core:jackson-annotations:${versions.jackson_annotations}"
   javaRestTestImplementation project(':x-pack:plugin:core')
   javaRestTestImplementation project(':x-pack:plugin:security')
   javaRestTestImplementation project(':x-pack:plugin:ccr')

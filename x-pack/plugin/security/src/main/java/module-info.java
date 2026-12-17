@@ -84,6 +84,11 @@ module org.elasticsearch.security {
     exports org.elasticsearch.xpack.security.audit to org.elasticsearch.internal.security;
     exports org.elasticsearch.xpack.security.audit.logfile to org.elasticsearch.internal.security;
     exports org.elasticsearch.xpack.security.metric to org.elasticsearch.internal.security;
+    exports org.elasticsearch.xpack.security.cloud to org.elasticsearch.internal.security;
+    exports org.elasticsearch.xpack.security.cloud.uiam to org.elasticsearch.internal.security;
+    exports org.elasticsearch.xpack.security.cloud.model to org.elasticsearch.internal.security;
+    exports org.elasticsearch.xpack.security.cloud.response to org.elasticsearch.internal.security;
+    exports org.elasticsearch.xpack.security.cloud.authenticator to org.elasticsearch.internal.security;
 
     provides ActionLoggingFieldsProvider with SecurityActionLoggingFieldsProvider;
 

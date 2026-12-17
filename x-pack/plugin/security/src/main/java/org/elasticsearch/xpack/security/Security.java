@@ -376,6 +376,12 @@ import org.elasticsearch.xpack.security.authz.store.FileRolesStore;
 import org.elasticsearch.xpack.security.authz.store.NativePrivilegeStore;
 import org.elasticsearch.xpack.security.authz.store.NativeRolesStore;
 import org.elasticsearch.xpack.security.authz.store.RoleProviders;
+import org.elasticsearch.xpack.security.cloud.CloudAuthenticationFields;
+import org.elasticsearch.xpack.security.cloud.CloudAuthenticationSettings;
+import org.elasticsearch.xpack.security.cloud.IamProjectResource;
+import org.elasticsearch.xpack.security.cloud.authenticator.CloudAccessTokenAuthenticator;
+import org.elasticsearch.xpack.security.cloud.uiam.UniversalIamClient;
+import org.elasticsearch.xpack.security.cloud.uiam.UniversalIamService;
 import org.elasticsearch.xpack.security.ingest.SetSecurityUserProcessor;
 import org.elasticsearch.xpack.security.metric.IndexPrivilegesCacheMetrics;
 import org.elasticsearch.xpack.security.operator.DefaultOperatorOnlyRegistry;
@@ -1204,7 +1210,28 @@ public class Security extends Plugin
             operatorPrivilegesService.set(OperatorPrivileges.NOOP_OPERATOR_PRIVILEGES_SERVICE);
         }
 
-        final List<CustomAuthenticator> customAuthenticators = getCustomAuthenticatorFromExtensions(extensionComponents);
+        List<CustomAuthenticator> customAuthenticators = getCustomAuthenticatorFromExtensions(extensionComponents);
+        if (customAuthenticators.isEmpty() && CloudAuthenticationSettings.UNIVERSAL_IAM_SERVICE_ENABLED_SETTING.get(settings)) {
+            var uiamClient = new UniversalIamClient(settings, threadPool.getThreadContext(), environment, resourceWatcherService);
+            var universalIamService = new UniversalIamService(
+                settings,
+                uiamClient,
+                threadPool,
+                // TODO need to not use hard-coded values
+                () -> new IamProjectResource("projectId", "1", "elasticsearch"),
+                () -> new RealmConfig.RealmIdentifier("saml", "elastic-cloud"),
+                Set::of
+            );
+            components.add(uiamClient);
+
+            customAuthenticators = List.of(
+                new CloudAccessTokenAuthenticator(
+                    () -> universalIamService,
+                    threadPool,
+                    telemetryProvider.getMeterRegistry()
+                )
+            );
+        }
         PluggableAuthenticatorChain pluggableAuthenticatorChain = new PluggableAuthenticatorChain(customAuthenticators);
         components.add(pluggableAuthenticatorChain);
         components.addAll(customAuthenticators);
@@ -1806,6 +1833,8 @@ public class Security extends Plugin
         // hide settings
         settingsList.add(Setting.stringListSetting(SecurityField.setting("hide_settings"), Property.NodeScope, Property.Filtered));
 
+        settingsList.addAll(CloudAuthenticationSettings.getSettings());
+
         return settingsList;
     }
 
@@ -1822,6 +1851,7 @@ public class Security extends Plugin
             headers.add(new RestHeaderDefinition(AuthenticationServiceField.RUN_AS_USER_HEADER, false));
         }
         headers.add(new RestHeaderDefinition(JwtRealm.HEADER_CLIENT_AUTHENTICATION, false));
+        headers.add(new RestHeaderDefinition(CloudAuthenticationFields.CLIENT_AUTHENTICATION_HEADER, false));
         return headers;
     }
 
