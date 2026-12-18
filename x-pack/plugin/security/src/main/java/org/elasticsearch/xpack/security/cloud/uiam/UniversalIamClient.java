@@ -459,7 +459,9 @@ public class UniversalIamClient implements Closeable {
 
         var httpDelete = SimpleHttpRequest.create(Method.DELETE, revokeApiKeyUri.resolve(keyId));
         httpDelete.addHeader(HttpHeaders.AUTHORIZATION, apiKey.getHeader());
-        httpDelete.addHeader(CLIENT_AUTHENTICATION_HEADER, apiKey.getClientAuthenticationSharedSecret().toString());
+        if (apiKey.getClientAuthenticationSharedSecret() != null) {
+            httpDelete.addHeader(CLIENT_AUTHENTICATION_HEADER, apiKey.getClientAuthenticationSharedSecret().toString());
+        }
 
         logger.debug("Revoking API key from Universal IAM service {}", httpDelete.getRequestUri());
 
@@ -513,6 +515,10 @@ public class UniversalIamClient implements Closeable {
 
         final CloseableHttpAsyncClient httpAsyncClient = HttpAsyncClients.custom()
             .setConnectionManager(newConnectionManager)
+            // With a client certificate HttpClient binds each connection to the TLS principal and then refuses to reuse it for
+            // requests that do not carry that state. Every request uses the same certificate, so tracking it only forces a new
+            // TLS handshake per request.
+            .disableConnectionState()
             .setRetryStrategy(CONNECTION_ERROR_RETRY_STRATEGY)
             .build();
         httpAsyncClient.start();

@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.security.cloud.uiam;
 
-import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
+import com.sun.net.httpserver.HttpsServer;
 
 import org.apache.hc.client5.http.ConnectTimeoutException;
 import org.apache.hc.client5.http.HttpHostConnectException;
@@ -27,6 +29,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
@@ -281,6 +284,57 @@ public class UniversalIamClientTests extends ESTestCase {
         }
     }
 
+    public void testMutualTlsWithTrustedClientCertificate() throws Exception {
+        try (MockWebServer mtlsServer = startMutualTlsServer()) {
+            final String apiKeyId = randomAlphaOfLength(18);
+            final String orgId = Integer.toString(randomIntBetween(100000000, 999999999));
+            final String projectId = randomAlphanumericOfLength(32);
+            mtlsServer.enqueue(
+                response(
+                    200,
+                    apiKeyResponseBody(apiKeyId, randomAlphaOfLength(12), orgId, projectId, "elasticsearch", List.of("viewer"), null)
+                )
+            );
+
+            final CloudAuthenticationResponse response = authenticateAgainst(
+                mtlsServer,
+                Settings.builder()
+                    .put("serverless.universal_iam_service.ssl.certificate", getDataPath("ssl/client.crt"))
+                    .put("serverless.universal_iam_service.ssl.key", getDataPath("ssl/client.key"))
+            );
+
+            assertThat(response.getPrincipal(), equalTo(apiKeyId));
+            assertThat(mtlsServer.requests(), hasSize(1));
+        }
+    }
+
+    public void testClientRefusesToStartWithoutClientCertificate() throws Exception {
+        try (MockWebServer mtlsServer = startMutualTlsServer()) {
+            final SettingsException e = expectThrows(SettingsException.class, () -> authenticateAgainst(mtlsServer, Settings.builder()));
+            assertThat(e.getMessage(), containsString("always use mutual TLS"));
+            assertThat(e.getMessage(), containsString("serverless.universal_iam_service.ssl.certificate"));
+            assertThat("nothing may be sent without a client certificate", mtlsServer.requests(), empty());
+        }
+    }
+
+    public void testMutualTlsFailsWithUntrustedClientCertificate() throws Exception {
+        try (MockWebServer mtlsServer = startMutualTlsServer()) {
+            mtlsServer.enqueue(response(200, "{}"));
+
+            expectThrows(
+                ExecutionException.class,
+                () -> authenticateAgainst(
+                    mtlsServer,
+                    Settings.builder()
+                        .put("serverless.universal_iam_service.ssl.certificate", getDataPath("ssl/untrusted-client.crt"))
+                        .put("serverless.universal_iam_service.ssl.key", getDataPath("ssl/untrusted-client.key"))
+                )
+            );
+
+            assertThat("the request must not reach the server with an untrusted client certificate", mtlsServer.requests(), empty());
+        }
+    }
+
     public void testAuthenticationFailureResponse() {
         server.enqueue(response(401, uiamErrorResponse));
         final CloudToken credential = new CloudApiKey(randomApiKey(), null);
@@ -521,8 +575,7 @@ public class UniversalIamClientTests extends ESTestCase {
                 exchange.sendResponse(200, body);
             }
         }, serverAddress -> {
-            final Settings settings = Settings.builder()
-                .put("serverless.universal_iam_service.url", "http://" + serverAddress.getHostString() + ":" + serverAddress.getPort())
+            final Settings settings = mutualTlsClientSettings("https://" + serverAddress.getHostString() + ":" + serverAddress.getPort())
                 .build();
             final CloudToken credential = new CloudApiKey(randomApiKey(), null);
             final IamProjectResource project = new IamProjectResource(
@@ -640,8 +693,7 @@ public class UniversalIamClientTests extends ESTestCase {
             exchange.setHeader("Content-Type", "application/json");
             exchange.sendResponse(200, body);
         }, serverAddress -> {
-            final Settings settings = Settings.builder()
-                .put("serverless.universal_iam_service.url", "http://" + serverAddress.getHostString() + ":" + serverAddress.getPort())
+            final Settings settings = mutualTlsClientSettings("https://" + serverAddress.getHostString() + ":" + serverAddress.getPort())
                 .build();
             final CloudToken credential = new CloudApiKey(randomApiKey(), null);
             final IamProjectResource project = new IamProjectResource(
@@ -695,8 +747,7 @@ public class UniversalIamClientTests extends ESTestCase {
             exchange.setHeader("Content-Type", "application/json");
             exchange.sendResponse(200, body);
         }, serverAddress -> {
-            final Settings settings = Settings.builder()
-                .put("serverless.universal_iam_service.url", "http://" + serverAddress.getHostString() + ":" + serverAddress.getPort())
+            final Settings settings = mutualTlsClientSettings("https://" + serverAddress.getHostString() + ":" + serverAddress.getPort())
                 .build();
             final CloudToken credential = new CloudApiKey(randomApiKey(), null);
             final IamProjectResource project = new IamProjectResource(
@@ -886,6 +937,75 @@ public class UniversalIamClientTests extends ESTestCase {
         assertThat(sentRequest.getHeader("X-Client-Authentication"), equalTo(sharedSecret.toString()));
     }
 
+    /**
+     * An upstream service that obtained an internal credential signs a provenance assertion and passes it to us in
+     * {@code X-Client-Authentication}. We never create or inspect it, so it must reach UIAM byte for byte.
+     */
+    private static SecureString randomUpstreamAssertion() {
+        final String jwtLikeSegment = randomAlphanumericOfLength(40) + "-_" + randomAlphanumericOfLength(40);
+        return new SecureString(("Assertion " + jwtLikeSegment + "." + jwtLikeSegment + "." + jwtLikeSegment).toCharArray());
+    }
+
+    public void testAuthenticateForwardsUpstreamAssertionUnchanged() throws Exception {
+        final IamProjectResource project = new IamProjectResource(randomAlphanumericOfLength(32), randomIdentifier(), "elasticsearch");
+        for (CloudToken credential : List.of(
+            new CloudApiKey(randomApiKey(), randomUpstreamAssertion()),
+            new CloudAccessToken(randomApiKey(), randomUpstreamAssertion())
+        )) {
+            server.enqueue(response(401, uiamErrorResponse));
+            expectThrows(
+                ExecutionException.class,
+                () -> tryAuthenticateProjects(new CloudTokenAuthenticationRequest(List.of(project), credential, false))
+            );
+
+            final MockRequest sentRequest = server.takeRequest();
+            assertThat(sentRequest.getHeader("Authorization"), equalTo(credential.getHeader()));
+            assertThat(
+                sentRequest.getHeader("X-Client-Authentication"),
+                equalTo(credential.getClientAuthenticationSharedSecret().toString())
+            );
+            assertThat(sentRequest.getHeader("X-Client-Authentication"), containsString("Assertion "));
+        }
+    }
+
+    public void testGrantApiKeyForwardsUpstreamAssertionUnchanged() throws Exception {
+        final SecureString assertion = randomUpstreamAssertion();
+        server.enqueue(response(401, uiamErrorResponse));
+
+        try (var client = buildClient()) {
+            var future = new PlainActionFuture<CloudGrantApiKeyResponse>();
+            client.grantApiKey(new CloudGrantApiKeyRequest(new CloudApiKey(randomApiKey(), assertion), "an API key", null), future);
+            expectThrows(ExecutionException.class, future::get);
+        }
+
+        assertThat(server.takeRequest().getHeader("X-Client-Authentication"), equalTo(assertion.toString()));
+    }
+
+    public void testRevokeApiKeyForwardsUpstreamAssertionUnchanged() throws Exception {
+        final SecureString assertion = randomUpstreamAssertion();
+        server.enqueue(response(204, ""));
+
+        try (var client = buildClient()) {
+            var future = new PlainActionFuture<Void>();
+            client.revokeApiKey(new CloudApiKey(randomApiKey(), assertion), "key-id", future);
+            future.get();
+        }
+
+        assertThat(server.takeRequest().getHeader("X-Client-Authentication"), equalTo(assertion.toString()));
+    }
+
+    public void testRevokeApiKeyWithoutClientAuthenticationHeader() throws Exception {
+        server.enqueue(response(204, ""));
+
+        try (var client = buildClient()) {
+            var future = new PlainActionFuture<Void>();
+            client.revokeApiKey(new CloudApiKey(randomApiKey(), null), "key-id", future);
+            future.get();
+        }
+
+        assertThat("an absent inbound header must not be invented", server.takeRequest().getHeader("X-Client-Authentication"), nullValue());
+    }
+
     public void testRevokeApiKeyFailureResponse() throws Exception {
         var sharedSecret = new SecureString(randomAlphanumericOfLength(36).toCharArray());
         var apiKey = randomApiKey();
@@ -960,8 +1080,7 @@ public class UniversalIamClientTests extends ESTestCase {
             exchange.setHeader("Content-Type", "application/json");
             exchange.sendResponse(200, body);
         }, serverAddress -> {
-            final Settings settings = Settings.builder()
-                .put("serverless.universal_iam_service.url", "http://" + serverAddress.getHostString() + ":" + serverAddress.getPort())
+            final Settings settings = mutualTlsClientSettings("https://" + serverAddress.getHostString() + ":" + serverAddress.getPort())
                 .build();
             final CloudToken credential = new CloudApiKey(randomApiKey(), null);
             final IamProjectResource project = new IamProjectResource(
@@ -1045,10 +1164,16 @@ public class UniversalIamClientTests extends ESTestCase {
         }
     }
 
-    @SuppressForbidden(reason = "use http server for testing connection retry and TTL behavior")
+    @SuppressForbidden(reason = "use https server for testing connection retry and TTL behavior")
     private void withMockHttpServer(String contextPath, TestHttpHandler handler, CheckedConsumer<InetSocketAddress, Exception> testLogic)
         throws Exception {
-        HttpServer server = MockHttpServer.createHttp(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        HttpsServer server = MockHttpServer.createHttps(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(mutualTlsServerSslContext()) {
+            @Override
+            public void configure(HttpsParameters params) {
+                params.setNeedClientAuth(true);
+            }
+        });
         server.createContext(contextPath, exchange -> handler.handle(new HttpExchangeWrapper(exchange)));
         server.start();
         try {
@@ -1134,11 +1259,52 @@ public class UniversalIamClientTests extends ESTestCase {
         }
     }
 
-    private UniversalIamClient buildClient() throws URISyntaxException {
-        final Settings settings = Settings.builder()
-            .put("serverless.universal_iam_service.url", server.getUri("/").toString())
-            .putList("serverless.universal_iam_service.ssl.certificate_authorities", getDataPath("ssl/ca.crt").toString())
+    /**
+     * Starts a server that requires a client certificate signed by the test CA, as UIAM does when mTLS is enforced.
+     */
+    private MockWebServer startMutualTlsServer() throws Exception {
+        final MockWebServer mtlsServer = new MockWebServer(mutualTlsServerSslContext(), true);
+        mtlsServer.start();
+        return mtlsServer;
+    }
+
+    private SSLContext mutualTlsServerSslContext() {
+        final Settings serverSettings = Settings.builder()
+            .put("ssl.keystore.path", getDataPath("ssl/server.p12"))
+            .putList("ssl.certificate_authorities", getDataPath("ssl/ca.crt").toString())
             .build();
+        return SslSettingsLoader.load(serverSettings, "ssl.", env).createSslContext();
+    }
+
+    /**
+     * Client settings for talking to a test server: trusts the test CA and presents a client certificate signed by it,
+     * because the client refuses to run without one.
+     */
+    private Settings.Builder mutualTlsClientSettings(String url) {
+        return Settings.builder()
+            .put("serverless.universal_iam_service.url", url)
+            .putList("serverless.universal_iam_service.ssl.certificate_authorities", getDataPath("ssl/ca.crt").toString())
+            .put("serverless.universal_iam_service.ssl.certificate", getDataPath("ssl/client.crt"))
+            .put("serverless.universal_iam_service.ssl.key", getDataPath("ssl/client.key"));
+    }
+
+    private CloudAuthenticationResponse authenticateAgainst(MockWebServer target, Settings.Builder clientSslSettings) throws Exception {
+        final Settings settings = Settings.builder()
+            .put("serverless.universal_iam_service.url", target.getUri("/").toString())
+            .putList("serverless.universal_iam_service.ssl.certificate_authorities", getDataPath("ssl/ca.crt").toString())
+            .put(clientSslSettings.build())
+            .build();
+        final CloudToken credential = new CloudApiKey(randomApiKey(), null);
+        final IamProjectResource project = new IamProjectResource(randomAlphanumericOfLength(32), randomIdentifier(), "elasticsearch");
+        try (var client = new UniversalIamClient(settings, new ThreadContext(Settings.EMPTY), env, mock(ResourceWatcherService.class))) {
+            final PlainActionFuture<CloudAuthenticationResponse> future = new PlainActionFuture<>();
+            client.authenticateProject(new CloudTokenAuthenticationRequest(List.of(project), credential, false), "test", future);
+            return future.get();
+        }
+    }
+
+    private UniversalIamClient buildClient() throws URISyntaxException {
+        final Settings settings = mutualTlsClientSettings(server.getUri("/").toString()).build();
         return new UniversalIamClient(settings, new ThreadContext(Settings.EMPTY), env, mock(ResourceWatcherService.class));
     }
 

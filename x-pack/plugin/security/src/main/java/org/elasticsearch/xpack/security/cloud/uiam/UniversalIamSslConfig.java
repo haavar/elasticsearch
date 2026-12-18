@@ -17,6 +17,7 @@ import org.elasticsearch.common.settings.SecureSetting;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.ssl.SslConfiguration;
 import org.elasticsearch.common.ssl.SslConfigurationKeys;
 import org.elasticsearch.common.ssl.SslConfigurationLoader;
@@ -45,6 +46,8 @@ import static org.elasticsearch.xpack.security.cloud.uiam.UniversalIamClient.SET
 /**
  * Loads "serverless.universal_iam_service.ssl.*" configuration from Settings, and makes the applicable configuration
  * (trust manager / key manager / hostname verification / cipher-suites) available for requests to UIAM services.
+ * <p>
+ * Requests to UIAM always use mutual TLS, so a client certificate and key are mandatory and there is no setting to turn that off.
  */
 public class UniversalIamSslConfig {
 
@@ -117,6 +120,15 @@ public class UniversalIamSslConfig {
             }
         };
         configuration = loader.load(environment.configDir());
+        if (configuration.keyConfig().hasKeyMaterial() == false) {
+            throw new SettingsException(
+                "Calls to the Universal IAM service always use mutual TLS, but no client certificate is configured. "
+                    + "Configure [{}ssl.certificate] and [{}ssl.key] (or [{}ssl.keystore.path])",
+                SETTING_PREFIX_UIAM,
+                SETTING_PREFIX_UIAM,
+                SETTING_PREFIX_UIAM
+            );
+        }
         load();
 
         final FileChangesListener listener = new FileChangesListener() {
