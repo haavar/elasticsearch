@@ -18,10 +18,12 @@ import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchResponseUtils;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
+import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.fixtures.testcontainers.TestContainersThreadFilter;
 import org.junit.ClassRule;
 import org.junit.rules.RuleChain;
 import org.junit.rules.TestRule;
+import org.testcontainers.utility.MountableFile;
 
 import java.time.Instant;
 import java.util.Arrays;
@@ -49,18 +51,46 @@ public class RemoteClusterSecurityCloudAuthenticationRestIT extends AbstractRemo
             ]
         }""";
 
+    /**
+     * The port UIAM serves HTTPS on. The UIAM container shares the Cosmos DB container's network, so the port is published there.
+     */
+    private static final int UIAM_HTTPS_PORT = 8443;
+
+    /**
+     * Plays the upstream Elastic service that obtained the internal credential and vouches for it with a signed assertion. Elasticsearch
+     * only forwards the assertion to UIAM.
+     */
+    private static final UiamProvenanceAssertion upstreamService = new UiamProvenanceAssertion(
+        "ssl/uiam-upstream.crt",
+        "ssl/uiam-upstream.key"
+    );
+
     private static final CosmosDbEmulatorTestContainer cosmosDbContainer = new CosmosDbEmulatorTestContainer();
     private static final UiamServiceTestContainer uiamContainer = new UiamServiceTestContainer(cosmosDbContainer);
 
     static {
+        // Elasticsearch must use mutual TLS to talk to UIAM, so serve UIAM over HTTPS and trust the CA that signed the client certificate.
+        cosmosDbContainer.addExposedPort(UIAM_HTTPS_PORT);
+        uiamContainer.withCopyFileToContainer(MountableFile.forClasspathResource("ssl/uiam-server.crt"), "/etc/mtls/server.crt")
+            .withCopyFileToContainer(MountableFile.forClasspathResource("ssl/uiam-server.key"), "/etc/mtls/server.key")
+            .withCopyFileToContainer(MountableFile.forClasspathResource("ssl/uiam-ca.crt"), "/etc/mtls/ca.crt")
+            .withEnv("quarkus.tls.https.key-store.pem.0.cert", "/etc/mtls/server.crt")
+            .withEnv("quarkus.tls.https.key-store.pem.0.key", "/etc/mtls/server.key")
+            .withEnv("quarkus.tls.https.trust-store.pem.certs", "/etc/mtls/ca.crt");
+
         queryCluster = ElasticsearchCluster.local()
             .name("query-cluster")
             .apply(commonClusterConfig)
             .setting("xpack.security.remote_cluster_client.ssl.enabled", "true")
             .setting("xpack.security.remote_cluster_client.ssl.certificate_authorities", "remote-cluster-ca.crt")
             .setting("serverless.universal_iam_service.enabled", "true")
-            .setting("serverless.universal_iam_service.url", uiamContainer::getUiamUrl)
-            .setting("serverless.universal_iam_service.ssl.verification_mode", "none")
+            .setting("serverless.universal_iam_service.url", () -> "https://" + uiamContainer.getHost() + ":" + uiamHttpsPort())
+            .setting("serverless.universal_iam_service.ssl.certificate_authorities", "uiam-ca.crt")
+            .setting("serverless.universal_iam_service.ssl.certificate", "uiam-client.crt")
+            .setting("serverless.universal_iam_service.ssl.key", "uiam-client.key")
+            .configFile("uiam-ca.crt", Resource.fromClasspath("ssl/uiam-ca.crt"))
+            .configFile("uiam-client.crt", Resource.fromClasspath("ssl/uiam-client.crt"))
+            .configFile("uiam-client.key", Resource.fromClasspath("ssl/uiam-client.key"))
             .keystore("cluster.remote." + REMOTE_CLUSTER_ALIAS + ".credentials", () -> {
                 if (API_KEY_REFERENCE.get() == null) {
                     final Map<String, Object> apiKeyMap = createCrossClusterAccessApiKey(API_KEY_ACCESS);
@@ -80,6 +110,10 @@ public class RemoteClusterSecurityCloudAuthenticationRestIT extends AbstractRemo
             .setting("xpack.security.remote_cluster_server.ssl.certificate", "remote-cluster.crt")
             .keystore("xpack.security.remote_cluster_server.ssl.secure_key_passphrase", "remote-cluster-password")
             .build();
+    }
+
+    private static int uiamHttpsPort() {
+        return cosmosDbContainer.getMappedPort(UIAM_HTTPS_PORT);
     }
 
     @ClassRule
@@ -126,7 +160,7 @@ public class RemoteClusterSecurityCloudAuthenticationRestIT extends AbstractRemo
         search.setOptions(
             RequestOptions.DEFAULT.toBuilder()
                 .addHeader("Authorization", "Bearer " + uiamAccessToken)
-                .addHeader(CLIENT_AUTHENTICATION_HEADER, uiamContainer.getSharedSecret())
+                .addHeader(CLIENT_AUTHENTICATION_HEADER, "Assertion " + upstreamService.signFor(uiamAccessToken))
         );
         var response = client().performRequest(search);
 
@@ -139,7 +173,7 @@ public class RemoteClusterSecurityCloudAuthenticationRestIT extends AbstractRemo
         }
     }
 
-    public void testRcsWithIncorrectSharedSecretFails() throws Exception {
+    public void testRcsWithAssertionForAnotherCredentialFails() throws Exception {
         configureRemoteCluster(false);
 
         var uiamAccessToken = uiamContainer.createCloudAccessToken(
@@ -159,16 +193,13 @@ public class RemoteClusterSecurityCloudAuthenticationRestIT extends AbstractRemo
         search.setOptions(
             RequestOptions.DEFAULT.toBuilder()
                 .addHeader("Authorization", "Bearer " + uiamAccessToken)
-                .addHeader(CLIENT_AUTHENTICATION_HEADER, "not " + uiamContainer.getSharedSecret())
+                .addHeader(CLIENT_AUTHENTICATION_HEADER, "Assertion " + upstreamService.signWithMismatchedCredentialHash(uiamAccessToken))
         );
 
-        var response = expectThrows(
-            ResponseException.class,
-            () -> client().performRequest(search)
-        );
+        var response = expectThrows(ResponseException.class, () -> client().performRequest(search));
 
         assertThat(response.getResponse().getStatusLine().getStatusCode(), equalTo(401));
-        assertThat(response.getMessage(), containsString("failed to authenticate cloud access token: [0x0E0AA3]"));
+        assertThat(response.getMessage(), containsString("failed to authenticate cloud access token: [0xD6EFE1]"));
     }
 
     public void testRcsWithLocalOnlyRole() throws Exception {
@@ -201,12 +232,9 @@ public class RemoteClusterSecurityCloudAuthenticationRestIT extends AbstractRemo
         search.setOptions(
             RequestOptions.DEFAULT.toBuilder()
                 .addHeader("Authorization", "Bearer " + uiamAccessToken)
-                .addHeader(CLIENT_AUTHENTICATION_HEADER, uiamContainer.getSharedSecret())
+                .addHeader(CLIENT_AUTHENTICATION_HEADER, "Assertion " + upstreamService.signFor(uiamAccessToken))
         );
-        var response = expectThrows(
-            ResponseException.class,
-            () -> client().performRequest(search)
-        );
+        var response = expectThrows(ResponseException.class, () -> client().performRequest(search));
 
         assertThat(response.getResponse().getStatusLine().getStatusCode(), equalTo(403));
         assertThat(response.getMessage(), containsString("no remote indices privileges apply for the target cluster"));

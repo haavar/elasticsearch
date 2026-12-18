@@ -78,3 +78,36 @@ mv remote-cluster-client/remote-cluster-client.* ./
 rm remote-cluster-client.zip
 rmdir remote-cluster-client
 -----------------------------------------------------------------------------------------------------------
+
+== UIAM mutual TLS certificates
+The `uiam-*` files are used by `RemoteClusterSecurityCloudAuthenticationRestIT`. They are plain openssl certificates:
+`uiam-ca.crt` signs both `uiam-server.crt` (SANs `localhost` and `127.0.0.1`, used by the UIAM container) and
+`uiam-client.crt` (extended key usage `clientAuth`, presented by Elasticsearch). The keys are unencrypted PKCS8.
+
+[source,shell]
+-----------------------------------------------------------------------------------------------------------
+openssl genrsa -out ca.key 2048
+openssl req -x509 -new -key ca.key -sha256 -days 5000 -subj "/CN=UIAM test CA" -out uiam-ca.crt
+
+printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' > s.ext
+openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out uiam-server.key
+openssl req -new -key uiam-server.key -subj "/CN=uiam" -out s.csr
+openssl x509 -req -in s.csr -CA uiam-ca.crt -CAkey ca.key -CAcreateserial -days 5000 -sha256 -extfile s.ext -out uiam-server.crt
+
+printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n' > c.ext
+openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out uiam-client.key
+openssl req -new -key uiam-client.key -subj "/CN=elasticsearch uiam client" -out c.csr
+openssl x509 -req -in c.csr -CA uiam-ca.crt -CAkey ca.key -CAcreateserial -days 5000 -sha256 -extfile c.ext -out uiam-client.crt
+-----------------------------------------------------------------------------------------------------------
+
+`uiam-upstream.crt` and `uiam-upstream.key` play the upstream service that signs provenance assertions in
+`RemoteClusterSecurityCloudAuthenticationRestIT`. UIAM requires the assertion `sub` to be a SAN of the signing certificate, so it carries
+the project style `eident` DNS SAN that UIAM accepts without registration:
+
+[source,shell]
+-----------------------------------------------------------------------------------------------------------
+printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=DNS:eident.a4498125893746cea6586dba5878a9ca.project.elasticsearch.type.10.organization\n' > u.ext
+openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out uiam-upstream.key
+openssl req -new -key uiam-upstream.key -subj "/CN=upstream service" -out u.csr
+openssl x509 -req -in u.csr -CA uiam-ca.crt -CAkey ca.key -CAcreateserial -days 5000 -sha256 -extfile u.ext -out uiam-upstream.crt
+-----------------------------------------------------------------------------------------------------------
